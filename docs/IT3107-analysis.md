@@ -362,6 +362,21 @@ glibc is changed to always run `flush` when rewriting the PLT instead of relying
 - SATA PIO and DMA and Ethernet all run without LP: `paide` does what the firmware does
   from the main CPU (see the SATA notes). LP is left running, since how to stop it is not
   known (Linux starts it with `SYS_CTRL = 0x2 << 12`). [confirmed / unknown]
+- **At rest the firmware only waits for events.** Its trap handler fetches pending sources
+  through `0x60001030`-`0x6000103c`, queues them, and acknowledges them at `0x6000121c`.
+  It takes the sources enabled at `0x60001200`: at rest only `0x80000`, the channel
+  trigger; it adds a channel's own sources while it runs a command there. It keeps state
+  and counters at the start of S3 SRAM (`0x70000030`-`0x700000ec`), below the GMAC
+  descriptors at `0x70001000`. [from the disassembly]
+- With NetBSD driving both channels, interrupts on, nothing in `0x60001000`-`0x6000102c`,
+  `0x60001100`-`0x6000111c`, `0x60001200`-`0x60001204` or that S3 area changed, through
+  attach, an NFS boot, 400 MB of reads on both drives at once, and checksums, in two
+  boots, one of them with RAIDiator in the middle of a resync when NetBSD was loaded. LP
+  busy (`0x60001008`) read 0 each time. [measured]
+- `0x60001200` ignores writes from the main CPU. `0x60001004` (channel enable, `0x30`
+  under RAIDiator: SATA 0 and 1) takes them; `paide` clears it so that a trigger is
+  refused. [confirmed on hardware; that a cleared enable refuses a trigger is
+  assumed from how Linux starts a channel]
 
 ## Boot and iboot
 
@@ -425,15 +440,15 @@ ways with matching MD5]
 ### SATA
 
 From `padre_io.ko` and the LP firmware; `sys/arch/padre/padre/padreide.c` runs the
-channels through `wdc`, in PIO and in DMA. [confirmed: both bays IDENTIFY as 2 TB drives
-with LBA48, attach at Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA gives
-the same checksum]
+channels through `wdc`, in PIO and in DMA, with completions taken from the disk
+interrupts. [confirmed: both bays IDENTIFY as 2 TB drives with LBA48, attach at
+Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA gives the same checksum]
 
 - **Each channel has a direct task file** at `0x60007000 + n * 0x100`: ATA register `r`
   is the low byte of the 32-bit word at `+4 * r`, and the alternate status is at
   `+0x38`. Only 32-bit accesses are used.
 - **Device control writes are ignored**, so there is no software reset and no `nIEN`.
-  The driver polls.
+  Interrupts are turned on and off in `+0x80` instead (below).
 - **PIO data goes through `+0`, one 16-bit word per 32-bit access**, after polling
   `+0x84`: bit 4 means a word can be read, bit 5 that one can be written. The low half
   holds the bytes in disk order with byte 0 in bits 15:8, so a big-endian store puts
@@ -454,8 +469,21 @@ the same checksum]
   them on by setting `0x1dc00000` and off by setting `0x1c000000` and clearing
   `0x01c00000`. Linux turns them off around commands it polls from the CPU. RAIDiator
   leaves `0x05c48000` there. After the reset `paide` writes that value back with the
-  interrupts off. With `0x48000` left as the reset writes it, Ultra-DMA mode setting
+  interrupts on. With `0x48000` left as the reset writes it, Ultra-DMA mode setting
   failed. [confirmed on hardware]
+- **Channel n interrupts on INTC line 32 + n.** `+0x84`, besides the PIO bits, holds the
+  causes: bit 3 is the drive's interrupt (`0x63108` with one pending, `0x63100` idle) and
+  bits 0-2 are power management and hot plug events, as `padre_sata_intr` decodes them.
+  Setting `0x1c000000` in `+0x80` (keeping `0x01c00000`) acknowledges it, as
+  `padre_sata_intr` does. Under RAIDiator LP reports command completion and these lines
+  only carry link events, but with commands issued from the CPU the line is raised for
+  each of them. [confirmed on hardware]
+- **Acknowledge before handing the completion to `wdc`.** `wdc` may start the next command
+  from its handler, and an acknowledge after that lost the next completion. A completion
+  on one channel while the other channel's handler ran was also lost, so `paide` puts one
+  handler on both lines that goes on while either channel shows bit 3. Each DMA
+  completion also waits up to 1 ms for the engine's active bit to clear after the drive
+  goes idle. [confirmed on hardware: two 500 MB reads at once, no lost interrupts]
 - **DMA goes through MC DMA channel n + 4** at `0x60002800 + (n + 4) * 0x10`: FIFO control
   at `+0` (enable `0x8000`, active `0x4000`, low 15 bits a configuration Linux sets up),
   bus address at `+8`, and the length at `+0xc` with `0x02000000` (end of packet) and
@@ -465,9 +493,9 @@ the same checksum]
 - **The DJ register for channel n is at `0x60005008 + n * 4`.** LP writes `0x90` (direct)
   before any command outside X-RAID; RAIDiator leaves other values (`0x181`, `0x4`) when
   a resync is running. `paide` writes `0x90` before each DMA command.
-- DMA reads run at about 19.7 MB/s on both drives, with the CPU polling and copying out of
-  a bounce buffer. RAIDiator takes the disk interrupts on lines 32 and 33; NetBSD does
-  not use them yet. [unknown]
+- DMA reads run at about 19.7 MB/s on one drive, and about 10.6 MB/s each with both
+  drives reading at once. The CPU copies every transfer out of a bounce buffer, and that
+  is the limit. [measured]
 - **After a COMRESET the drives are slow for a while.** The first command can stay busy
   for tens of ms, and SET FEATURES for the transfer mode then timed out (1 s each) on one
   drive or the other, at random, leaving it at PIO mode 0 or without Ultra-DMA. Issued
