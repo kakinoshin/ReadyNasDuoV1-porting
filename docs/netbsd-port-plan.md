@@ -35,8 +35,10 @@ and `MRCOFFEE` are the precedent for a PCI-integrated SoC.
 - `flush` is emulated from the illegal instruction trap. The `ld.elf_so` PLT code, signal
   trampolines and GCC trampolines depend on it.
 - **`spl` cannot use PSR.PIL.** The field is a single global-disable bit, so IPL levels must
-  be built in software from the INTC masks, for example a per-IPL `MASK_H`/`MASK_L` table.
-  `splhigh` can still use the PIL bit. Every mask write needs the bug 505 dummy write.
+  be built in software. They cannot be built from the INTC masks either: an edge-triggered
+  line that is masked loses its edge. `spl` only moves `ci_cpl`, and an interrupt the IPL
+  holds off is marked pending and run from `splx`, as on x86 and in `arm/pic`.
+  Every mask write needs the bug 505 dummy write.
   Trap levels are fixed per line and cannot be programmed, so the IPL of a line comes from
   the table, not from the trap level. The `sparc` port's `ipl.h` and softint scheme, which
   rely on real PIL levels and the sun4m soft interrupt register, do not carry over.
@@ -66,7 +68,7 @@ and `MRCOFFEE` are the precedent for a PCI-integrated SoC.
 | M4 | Userland | **Done:** `/rescue/sh` runs from a RAM disk, with pipes, subshells and signals, driven over serial | Yes |
 | M5 | PCI and USB | **Done:** `pcic`, `uhci`, `ehci`; root on USB storage, multi-user boot to `login:` with the full sparc userland | Yes |
 | M6 | Ethernet | **Done:** `gm0` at 1000baseT, DHCP from userland, multi-user boot with an NFS root | Yes |
-| M7 | SATA | Analyse LP and DJ, attach `wd`. **In progress:** `wd0`/`wd1` attach and read at Ultra-DMA mode 6 without LP, interrupt driven; writes remain | Yes |
+| M7 | SATA | Analyse LP and DJ, attach `wd`. **In progress:** `wd0`/`wd1` attach at Ultra-DMA mode 6 without LP, interrupt driven; reads and writes verified on a scratch SSD; a file system on disk remains | Yes |
 
 USB comes before Ethernet because the VIA controllers are standard: existing drivers give
 us storage without any custom IP analysis.
@@ -99,9 +101,14 @@ us storage without any custom IP analysis.
 3. `tools/build-kernel.sh PADRE_NFS` builds a kernel with the client address, gateway and
    `SERVER:PATH` fixed in `conf/PADRE_NFS`; change them there for another network. Load it
    as in step 3 above.
-4. The disks attach as `wd0` and `wd1`. The X-RAID data on them is live, so only read
-   them (`/dev/rwd0c`, the whole disk); roots built before the `wd` nodes were added need
-   `mknod /dev/rwd0c c 11 2` (minor is unit * 8 + partition).
+4. The disks attach as `wd0` and `wd1`. With the X-RAID disks in, their data is live, so
+   only read them (`/dev/rwd0c`, the whole disk); roots built before the `wd` nodes were
+   added need `mknod /dev/rwd0c c 11 2` (minor is unit * 8 + partition). Write tests use
+   a scratch SSD alone in bay 1, with RAIDiator installed on it by a factory reset, and
+   a region past the last partition and clear of the X-RAID superblock near the end.
+5. The client address must be outside the router's DHCP range: `192.168.0.104` was
+   taken by another device (`gm0: DAD duplicate address`) and the root mount failed.
+   `PADRE_NFS` now uses `192.168.0.250`, and the export must name the same address.
 
 ## Risks and open items
 
@@ -121,9 +128,9 @@ know `MACHINE=padre` yet.
 5. **LP is left running.** SATA PIO, SATA DMA and Ethernet run without LP, but it keeps
    running the state RAIDiator left (often in the middle of an X-RAID resync), and how to
    stop it is not known. Its firmware only acts on events, and with NetBSD driving the
-   channels no LP register or LP state in S3 SRAM changed in two boots of reads. `paide`
-   clears the LP channel enables so that a trigger is refused, and keeps watching those
-   locations (a bring-up aid) for the first writes. LP itself is not stopped.
+   channels no LP register or LP state in S3 SRAM changed in two boots of reads, nor in
+   a boot with SSD reads and writes. `paide` clears the LP channel enables so that a
+   trigger is refused. LP itself is not stopped.
 6. **Loading late after boot.** `padre_go.ko` overwrites `0x90000000` without asking Linux. The
    one run 4 hours after boot left Linux wedged, and runs right after boot all worked. The
    cause is not proven, so load it soon after boot.
@@ -132,8 +139,10 @@ know `MACHINE=padre` yet.
 8. **No NAND writes.** They risk bricking the unit, and recovery options for iboot are limited.
 9. **No timecounter.** The kernel still uses the MI dummy counter. `delay()` counts timer 1
    down in `TM_CNTDIAG`, which could also back a timecounter.
-10. **Software `spl` is lightly tested.** So far only the timer interrupts; a device at a
-    different IPL is the first real check of the mask tables.
+10. **Software `spl` is lightly tested.** It now defers interrupts in software. A
+    multi-user NFS boot with USB, Ethernet and SATA DMA reads and writes ran clean, but
+    nested deferral (several lines pending at different IPLs) has not been looked at
+    closely.
 11. **Slow traps.** Every trap from user mode moves all user windows through `pcb_rw`, and
     each executable mapping invalidates the whole I-cache.
 12. **FPU emulation is partial.** `libc` and `/rescue` contain FPU instructions; the kernel
@@ -170,19 +179,19 @@ know `MACHINE=padre` yet.
 18. **SATA gaps.** `paide` runs DMA at about 19.7 MB/s on one drive and 10.6 MB/s each
     on two, limited by the CPU copying through a bounce buffer. Completions come from the
     disk interrupts; a DMA timeout ends the transfer with the data if the engine did
-    finish and with an error otherwise. Nothing has been written to the disks yet. Resets
-    are a COMRESET followed by 3 s of SET FEATURES to settle the drive, found by trial:
-    without it the transfer mode probe failed at random. Attach takes about 6 s longer
-    for it. RAIDiator may be resyncing X-RAID when NetBSD is loaded; the COMRESET stops
-    the command in flight, but see risk 5 for LP. The attach still prints the DJ, MC and
-    link state, `paide` prints every change in LP's registers, and `PADRE_NFS` sets
-    `PADRE_VERBOSE` for the `wd` transfer modes; all are bring-up aids.
+    finish and with an error otherwise. Writes have only been tried on the scratch SSD.
+    The reset is now libata's hardreset and debounce, retried up to three times, with
+    Infrant's PHY writes around it; the
+    2 TB drives, whose transfer-mode setting failed after the older reset, have not been
+    retried with it. RAIDiator may be resyncing X-RAID when NetBSD is loaded; the
+    COMRESET stops the command in flight, but see risk 5 for LP. A link event is printed
+    at most once a second; hot plug is not handled.
 19. **Console input can stop.** Once, input sent during a PIO read stopped the UART0
     receive interrupt for good, as a burst did under Linux. The clock now checks for a
     character that waited two ticks with no receive interrupt and collects it from a soft
     interrupt, printing `pcons: receive interrupt lost` with the status the first time.
     That path has not been seen to run yet.
-20. **One NFS root failure.** One boot could not mount the root: every `nfs_boot`
-    send failed with `EADDRNOTAVAIL` (49), also on retry from the prompt. The next boots
-    were fine. Possibly an address conflict: RAIDiator sometimes gets 192.168.0.104 by
-    DHCP, the static address `PADRE_NFS` uses. Not confirmed.
+20. **NFS root failures were an address conflict.** One boot failed every `nfs_boot`
+    send with `EADDRNOTAVAIL` (49); a later one reported `DAD duplicate address` for
+    192.168.0.104, which another device had from DHCP. `PADRE_NFS` now uses
+    192.168.0.250, outside the range seen in use (see Running from NFS).

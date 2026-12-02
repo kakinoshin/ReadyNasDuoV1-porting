@@ -166,6 +166,20 @@ The disk channels (32, 33) are levels 5 and 6, Ethernet (41) level 10, LP (44) l
 `ICAUSE` was read and cleared by writing the same bits back. Whether level 15 can be
 blocked by PIL was not tested.
 
+**Some lines are edge triggered, and a masked edge is lost.** Linux's `irq.c` sets lines
+10, 11, 16-27, 40, 41, 43 and 44 up as level triggered: it clears their `ICAUSE` bit after
+the handler and then unmasks the line. The others, among them the timer (46), UART0 (8)
+and both disk channels (32, 33), are edge triggered, and Linux never clears their cause.
+A disk completion that arrived while its line was masked never set `ICAUSE`: the channel
+still showed its interrupt pending in `+0x84` bit 3, but the INTC had nothing. An SSD
+completes within microseconds of the command, while `wdc` still holds the channel at
+`IPL_BIO`, so with `spl` writing the masks about 1 % of commands waited for the 10 s
+`wdc` timeout. The NetBSD kernel now keeps the masks open and defers in software, as x86
+and `arm/pic` do: an interrupt above the current IPL runs at once, the others are marked
+pending and run from `splx`. Only a pending level-triggered line is masked until its
+handler has run. [confirmed on hardware: 1 GB of SSD reads, about 16,000 commands, with
+no lost interrupts]
+
 ### Console and flash access
 
 - `/etc/inittab` runs `getty -L ttyS1 9600`, and `padre_serial.c` registers the console with
@@ -441,8 +455,14 @@ ways with matching MD5]
 
 From `padre_io.ko` and the LP firmware; `sys/arch/padre/padre/padreide.c` runs the
 channels through `wdc`, in PIO and in DMA, with completions taken from the disk
-interrupts. [confirmed: both bays IDENTIFY as 2 TB drives with LBA48, attach at
-Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA gives the same checksum]
+interrupts. Most of a channel is standard, an ATA task file plus the SATA SStatus, SError
+and SControl registers, and `paide` drives those as `wdc_sataprobe` and
+`sata_reset_interface` do for other SATA controllers. Only the PHY setup, the interrupt
+bits, the MC DMA engine and DJ are Infrant's own. [confirmed: both bays IDENTIFY as 2 TB
+drives with LBA48, attach at Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA
+gives the same checksum. A 256 GB SATA SSD alone in bay 1 attaches at Ultra-DMA mode 6
+in about 1 s; a 64 MB write and a single-sector write read back as written, and RAIDiator
+booted normally from that disk afterwards]
 
 - **Each channel has a direct task file** at `0x60007000 + n * 0x100`: ATA register `r`
   is the low byte of the 32-bit word at `+4 * r`, and the alternate status is at
@@ -460,11 +480,26 @@ Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA gives the same checks
   to read or `| 0x41` to write at `+8`, done in bit 0 of `+4`, data at `+0xc`). On
   this unit no command through them ever completed. [unknown why]
 - PIO reads run at about 6.7 MB/s.
-- **Link registers**, as in `sata_init_chan`: SStatus at `+0x40` (`0x113` with a drive
-  up), SError at `+0x44`, SControl at `+0x48` (`0x11` sends COMRESET, `0x10` releases
-  it). `+0x80` and `+0x88` hold PHY setup; the reset writes `+0x88 = 0x80` and `+0x80 =
-  0x40000`, then `0x48000`. COMRESET is the only reset there is, and it also stops a
-  command RAIDiator left running.
+- **Link registers** are the standard SATA ones: SStatus at `+0x40` (`0x113` with a
+  drive up), SError at `+0x44`, SControl at `+0x48`. `+0x80` and `+0x88` hold PHY setup;
+  `sata_init_chan` writes `+0x88 = 0x80` and `+0x80 = 0x40000` before the COMRESET and
+  `+0x80 = 0x48000` after it. `paide` wraps those writes around a COMRESET done as
+  Linux's `sata_link_hardreset` does it: DET 1 for 50 ms with power management off and
+  the speed held to Gen1, 200 ms without touching SStatus, then `sata_link_debounce`
+  with the normal timing (the same DET for 100 ms, polled every 10 ms, within 2 s), then
+  clear SError. A link that does not come up gets up to three COMRESETs, as
+  `sata_init_chan` allows, and a link lost while the probe waits for BSY is reset again.
+  COMRESET is the only reset there is, and it also stops a command RAIDiator left
+  running. [confirmed: once, before the debounce, the SSD's link came up and dropped
+  within the first second with 10b/8b and disparity errors in SError, and stayed down
+  until the next COMRESET; with it, the next boot attached at once]
+- **The SSD exposed an earlier, home-grown reset.** With the drives' resets timed by
+  trial (three COMRESETs, then SET FEATURES every 50 ms for 3 s to "settle" the drive),
+  the SSD's link dropped and came back after each command, and attach could hang for
+  minutes. The standard sequence above, with SError cleared, attached it at once with no
+  link events. The 2 TB drives' slow transfer-mode setting after a reset, which the
+  settle loop was added for, was most likely the same mistake. [confirmed on the SSD; the
+  2 TB drives have not been retried]
 - **`+0x80` also carries the channel's interrupt bits.** `padre_set_sata_intr` turns
   them on by setting `0x1dc00000` and off by setting `0x1c000000` and clearing
   `0x01c00000`. Linux turns them off around commands it polls from the CPU. RAIDiator
@@ -484,6 +519,8 @@ Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA gives the same checks
   handler on both lines that goes on while either channel shows bit 3. Each DMA
   completion also waits up to 1 ms for the engine's active bit to clear after the drive
   goes idle. [confirmed on hardware: two 500 MB reads at once, no lost interrupts]
+- **The disk lines are edge triggered** (see Measured interrupts). Masking them in the
+  INTC loses completions, so `spl` must not do that.
 - **DMA goes through MC DMA channel n + 4** at `0x60002800 + (n + 4) * 0x10`: FIFO control
   at `+0` (enable `0x8000`, active `0x4000`, low 15 bits a configuration Linux sets up),
   bus address at `+8`, and the length at `+0xc` with `0x02000000` (end of packet) and
@@ -494,14 +531,8 @@ Ultra-DMA mode 6, and the same 8 MB read in PIO and in DMA gives the same checks
   before any command outside X-RAID; RAIDiator leaves other values (`0x181`, `0x4`) when
   a resync is running. `paide` writes `0x90` before each DMA command.
 - DMA reads run at about 19.7 MB/s on one drive, and about 10.6 MB/s each with both
-  drives reading at once. The CPU copies every transfer out of a bounce buffer, and that
-  is the limit. [measured]
-- **After a COMRESET the drives are slow for a while.** The first command can stay busy
-  for tens of ms, and SET FEATURES for the transfer mode then timed out (1 s each) on one
-  drive or the other, at random, leaving it at PIO mode 0 or without Ultra-DMA. Issued
-  later, the same command completed at once. Sending SET FEATURES every 50 ms for 3 s
-  after the reset made the probe pass on both drives in the two boots tried. Likely the
-  drive is still finishing what RAIDiator left it. [measured; cause unknown]
+  drives reading at once; the SSD reads at about 24 MB/s. The CPU copies every transfer
+  out of a bounce buffer, and that is the limit. [measured]
 - At boot RAIDiator may start an X-RAID resync onto the second disk (it did when that
   disk's first sector was blank). Loading NetBSD stops it partway.
 
