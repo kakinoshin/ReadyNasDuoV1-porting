@@ -492,7 +492,8 @@ booted normally from that disk afterwards]
   COMRESET is the only reset there is, and it also stops a command RAIDiator left
   running. [confirmed: once, before the debounce, the SSD's link came up and dropped
   within the first second with 10b/8b and disparity errors in SError, and stayed down
-  until the next COMRESET; with it, the next boot attached at once]
+  until the next COMRESET; with it, one boot attached at once and another needed all
+  three COMRESETs, then ran clean]
 - **The SSD exposed an earlier, home-grown reset.** With the drives' resets timed by
   trial (three COMRESETs, then SET FEATURES every 50 ms for 3 s to "settle" the drive),
   the SSD's link dropped and came back after each command, and attach could hang for
@@ -533,6 +534,11 @@ booted normally from that disk afterwards]
 - DMA reads run at about 19.7 MB/s on one drive, and about 10.6 MB/s each with both
   drives reading at once; the SSD reads at about 24 MB/s. The CPU copies every transfer
   out of a bounce buffer, and that is the limit. [measured]
+- **FFS works on the SSD.** On a wedge over free space past the last partition, `newfs`,
+  a copy of 64 MB plus `/usr/bin` (508 files), `fsck_ffs` and checksums of every file
+  were clean, and again after a power cycle and a RAIDiator boot. Reading a file runs at
+  about 11 MB/s, half the raw rate. [confirmed; the cause of the slower file reads is
+  not known]
 - At boot RAIDiator may start an X-RAID resync onto the second disk (it did when that
   disk's first sector was blank). Loading NetBSD stops it partway.
 

@@ -68,7 +68,7 @@ and `MRCOFFEE` are the precedent for a PCI-integrated SoC.
 | M4 | Userland | **Done:** `/rescue/sh` runs from a RAM disk, with pipes, subshells and signals, driven over serial | Yes |
 | M5 | PCI and USB | **Done:** `pcic`, `uhci`, `ehci`; root on USB storage, multi-user boot to `login:` with the full sparc userland | Yes |
 | M6 | Ethernet | **Done:** `gm0` at 1000baseT, DHCP from userland, multi-user boot with an NFS root | Yes |
-| M7 | SATA | Analyse LP and DJ, attach `wd`. **In progress:** `wd0`/`wd1` attach at Ultra-DMA mode 6 without LP, interrupt driven; reads and writes verified on a scratch SSD; a file system on disk remains | Yes |
+| M7 | SATA | Analyse LP and DJ, attach `wd`. **In progress:** `wd0`/`wd1` attach at Ultra-DMA mode 6 without LP, interrupt driven; reads, writes and an FFS file system verified on a scratch SSD | Yes |
 
 USB comes before Ethernet because the VIA controllers are standard: existing drivers give
 us storage without any custom IP analysis.
@@ -106,6 +106,12 @@ us storage without any custom IP analysis.
    added need `mknod /dev/rwd0c c 11 2` (minor is unit * 8 + partition). Write tests use
    a scratch SSD alone in bay 1, with RAIDiator installed on it by a factory reset, and
    a region past the last partition and clear of the X-RAID superblock near the end.
+   A disklabel would go in sector 0 over RAIDiator's MBR, so a file system goes on a
+   wedge instead, which lives only in memory: `tools/fstest.sh`, copied into the NFS root, adds
+   one with `dkctl addwedge` (the `dk` nodes are char/block 168), runs `newfs`, copies
+   files, checks them with `fsck_ffs -n` and checksums, and with `check` repeats the
+   checks after a reboot. `sort` there needs a file argument, since the root has no
+   `/dev/stdin`.
 5. The client address must be outside the router's DHCP range: `192.168.0.104` was
    taken by another device (`gm0: DAD duplicate address`) and the root mount failed.
    `PADRE_NFS` now uses `192.168.0.250`, and the export must name the same address.
@@ -190,7 +196,9 @@ know `MACHINE=padre` yet.
     receive interrupt for good, as a burst did under Linux. The clock now checks for a
     character that waited two ticks with no receive interrupt and collects it from a soft
     interrupt, printing `pcons: receive interrupt lost` with the status the first time.
-    That path has not been seen to run yet.
+    That path has not been seen to run yet. Later the receive interrupt stopped after
+    the USB serial adapter on the host was unplugged and replugged while NetBSD ran; the
+    count stayed put for good and the rescue did not run either.
 20. **NFS root failures were an address conflict.** One boot failed every `nfs_boot`
     send with `EADDRNOTAVAIL` (49); a later one reported `DAD duplicate address` for
     192.168.0.104, which another device had from DHCP. `PADRE_NFS` now uses
